@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """AmneziaWG Web Panel — Optimized, Mobile-First, Secure"""
 import asyncio
+import html
+import ipaddress
 import os
 import re
 import hmac
@@ -49,6 +51,9 @@ USERS_DB   = "/var/lib/amnezia-panel/users.db"
 MAIL_CONF  = "/etc/amnezia-mail.conf"
 STEALTH_CONF = "/etc/amnezia-stealth.conf"
 MAX_DEVICES_PER_USER = 10
+PBKDF2_ITERATIONS = 600_000
+DUMMY_PASSWORD_HASH = "pbkdf2_sha256$600000$00000000000000000000000000000000$" + "0" * 64
+
 
 def users_db():
     os.makedirs(os.path.dirname(USERS_DB), exist_ok=True)
@@ -58,7 +63,11 @@ def users_db():
         email TEXT NOT NULL,
         pass_hash TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
-        created_ts INTEGER NOT NULL)""")
+        created_ts INTEGER NOT NULL,
+        session_version INTEGER NOT NULL DEFAULT 0)""")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "session_version" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS devices(
         client_name TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
@@ -76,8 +85,40 @@ def users_db():
     return conn
 
 def hash_password(p: str) -> str:
-    salt = secrets.token_hex(8)
-    return f"sha256:{salt}:{hashlib.sha256((salt + p).encode()).hexdigest()}"
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest}"
+
+
+def verify_password_hash(p: str, password_hash: str) -> bool:
+    if password_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _, iterations, salt, expected = password_hash.split("$", 3)
+            iterations = int(iterations)
+            if not 100_000 <= iterations <= 10_000_000 or not re.fullmatch(r"[0-9a-f]{32}", salt) \
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                return False
+            digest = hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), iterations).hex()
+            return hmac.compare_digest(digest, expected)
+        except (ValueError, TypeError):
+            return False
+    if password_hash.startswith("sha256:"):
+        try:
+            _, salt, expected = password_hash.split(":", 2)
+        except ValueError:
+            return False
+        digest = hashlib.sha256((salt + p).encode()).hexdigest()
+        return hmac.compare_digest(digest, expected)
+    return False
+
+
+def password_needs_rehash(password_hash: str) -> bool:
+    if not password_hash.startswith("pbkdf2_sha256$"):
+        return True
+    try:
+        return int(password_hash.split("$", 3)[1]) < PBKDF2_ITERATIONS
+    except (ValueError, IndexError):
+        return True
 
 def get_api_token() -> str:
     """Токен для локальных вызовов API (бот -> панель). Автогенерация при первом обращении."""
@@ -94,31 +135,45 @@ def get_api_token() -> str:
 
 def get_user(username: str):
     conn = users_db()
-    row = conn.execute("SELECT username, email, pass_hash, status, created_ts FROM users WHERE username=?",
+    row = conn.execute("SELECT username, email, pass_hash, status, created_ts, session_version FROM users WHERE username=?",
                        (username,)).fetchone()
     conn.close()
     if not row:
         return None
-    return {"username": row[0], "email": row[1], "pass_hash": row[2], "status": row[3], "created_ts": row[4]}
+    return {"username": row[0], "email": row[1], "pass_hash": row[2], "status": row[3],
+            "created_ts": row[4], "session_version": row[5]}
 
-def make_user_token(username: str, ts: int) -> str:
-    sig = hmac.new(get_api_token().encode(), f"user-session:{username}:{ts}".encode(), hashlib.sha256).hexdigest()
-    return f"{username}.{ts}.{sig}"
+
+def make_user_token(username: str, ts: int, session_version: int) -> str:
+    sig = hmac.new(get_api_token().encode(),
+                   f"user-session:{username}:{ts}:{session_version}".encode(), hashlib.sha256).hexdigest()
+    return f"{username}.{ts}.{session_version}.{sig}"
+
 
 def check_user_token(token: str) -> str:
     """Возвращает username одобренного пользователя или ''."""
     try:
-        username, ts_str, sig = token.rsplit(".", 2)
+        parts = token.rsplit(".", 3)
+        if len(parts) == 4:
+            username, ts_str, version_str, sig = parts
+            session_version = int(version_str)
+        else:
+            username, ts_str, sig = token.rsplit(".", 2)
+            session_version = 0
         ts = int(ts_str)
     except (ValueError, AttributeError):
         return ""
     if not 0 <= time.time() - ts <= SESSION_DAYS * 86400:
         return ""
-    expected = hmac.new(get_api_token().encode(), f"user-session:{username}:{ts}".encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return ""
     u = get_user(username)
-    return username if u and u["status"] == "approved" else ""
+    if not u or u["status"] != "approved" or session_version != u["session_version"]:
+        return ""
+    if token.count(".") == 2:
+        message = f"user-session:{username}:{ts}"
+    else:
+        message = f"user-session:{username}:{ts}:{session_version}"
+    expected = hmac.new(get_api_token().encode(), message.encode(), hashlib.sha256).hexdigest()
+    return username if hmac.compare_digest(sig, expected) else ""
 
 class RedirectToUserLogin(Exception):
     pass
@@ -245,7 +300,7 @@ USE_SSL = get_config_val("ssl", "true").lower() == "true"
 # ================ Auth ================
 def load_credentials():
     """Возвращает (username, password_plain, password_hash).
-    password_hash имеет формат sha256:salt:hexdigest (приоритет над plaintext)."""
+    Поддерживаются PBKDF2, старый sha256:salt:hexdigest и legacy plaintext."""
     if not os.path.exists(CONFIG_FILE):
         raise RuntimeError("no config")
     cfg = {}
@@ -260,15 +315,31 @@ def load_credentials():
 
 def verify_password(p: str, password_plain: str, password_hash: str) -> bool:
     if password_hash:
-        try:
-            algo, salt, hexd = password_hash.split(":", 2)
-        except ValueError:
-            return False
-        if algo != "sha256":
-            return False
-        digest = hashlib.sha256((salt + p).encode()).hexdigest()
-        return hmac.compare_digest(digest, hexd)
+        return verify_password_hash(p, password_hash)
     return hmac.compare_digest(p, password_plain)
+
+
+def upgrade_admin_password(password: str):
+    """Прозрачно заменяет старый SHA-256/пароль plaintext на PBKDF2."""
+    new_hash = hash_password(password)
+    with open(CONFIG_FILE, encoding="utf-8") as f:
+        lines = f.readlines()
+    output = []
+    replaced = False
+    for line in lines:
+        if line.startswith("password_hash="):
+            if not replaced:
+                output.append(f"password_hash={new_hash}\n")
+                replaced = True
+        elif not line.startswith("password="):
+            output.append(line)
+    if not replaced:
+        output.append(f"password_hash={new_hash}\n")
+    tmp = f"{CONFIG_FILE}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(output)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_FILE)
 
 def make_token(secret: str, ts: int) -> str:
     sig = hmac.new(secret.encode(), f"panel-session:{ts}".encode(), hashlib.sha256).hexdigest()
@@ -289,12 +360,43 @@ def check_token(token: str, secret: str) -> bool:
 LOGIN_MAX_FAILS   = 5
 LOGIN_BAN_SECONDS = 600
 _login_fails = {}  # ip -> (count, first_ts, banned_until)
+_registration_attempts = {}  # ip -> [timestamps]
+
+
+def client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1"):
+        forwarded = request.headers.get("x-real-ip", "")
+        try:
+            return str(ipaddress.ip_address(forwarded))
+        except ValueError:
+            pass
+    return peer
+
+
+def _prune_rate_limits():
+    now = time.time()
+    for ip, rec in list(_login_fails.items()):
+        if now - rec[1] > LOGIN_BAN_SECONDS and (not rec[2] or now >= rec[2]):
+            _login_fails.pop(ip, None)
+    for ip, attempts in list(_registration_attempts.items()):
+        recent = [ts for ts in attempts if now - ts < 3600]
+        if recent:
+            _registration_attempts[ip] = recent
+        else:
+            _registration_attempts.pop(ip, None)
+    if len(_login_fails) > 10_000:
+        _login_fails.clear()
+
 
 def _login_blocked(ip: str) -> bool:
+    _prune_rate_limits()
     rec = _login_fails.get(ip)
     return bool(rec and rec[2] and time.time() < rec[2])
 
+
 def _register_login_fail(ip: str, username: str):
+    _prune_rate_limits()
     now = time.time()
     cnt, first, _ = _login_fails.get(ip, (0, now, 0))
     if now - first > LOGIN_BAN_SECONDS:
@@ -302,10 +404,11 @@ def _register_login_fail(ip: str, username: str):
     cnt += 1
     banned_until = now + LOGIN_BAN_SECONDS if cnt >= LOGIN_MAX_FAILS else 0
     _login_fails[ip] = (cnt, first, banned_until)
+    safe_username = re.sub(r"[\r\n\t]", "_", username)[:64]
     try:
         with open(AUTH_LOG, "a", encoding="utf-8") as f:
             f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} "
-                    f"Failed login attempt from {ip} (user={username})\n")
+                    f"Failed login attempt from {ip} (user={safe_username})\n")
     except Exception:
         pass
 
@@ -395,15 +498,23 @@ def check_github_updates():
     }
 
 # ================ SSH helpers ================
+def ensure_ssh_known_hosts():
+    os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
+    with open("/root/.ssh/known_hosts", "a", encoding="utf-8"):
+        pass
+    os.chmod("/root/.ssh/known_hosts", 0o600)
+
+
 def ssh_exec(ip, port, user, password, command, timeout=60):
-    cmd = ["sshpass", "-p", password, "ssh", "-n",
-           "-o", "StrictHostKeyChecking=no",
-           "-o", "UserKnownHostsFile=/dev/null",
+    ensure_ssh_known_hosts()
+    cmd = ["sshpass", "-e", "ssh", "-n",
+           "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "UserKnownHostsFile=/root/.ssh/known_hosts",
            "-o", "ConnectTimeout=15",
            "-p", str(port), f"{user}@{ip}", command]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, SSHPASS=password))
         return r.returncode == 0, r.stdout, r.stderr
     except Exception as e:
         return False, "", str(e)
@@ -412,10 +523,11 @@ def ssh_exec(ip, port, user, password, command, timeout=60):
 # Режимы 1/3 — локально (этот сервер), режим 2 — на SERVER-B по SSH-ключу.
 def srv_exec(command, timeout=60):
     if REMOTE_MODE:
+        ensure_ssh_known_hosts()
         cmd = ["ssh", "-n", "-i", SSH_KEY,
                "-o", "BatchMode=yes",
-               "-o", "StrictHostKeyChecking=no",
-               "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "StrictHostKeyChecking=accept-new",
+               "-o", "UserKnownHostsFile=/root/.ssh/known_hosts",
                "-o", "ConnectTimeout=15",
                "-p", str(SERVER_B_PORT), f"{SERVER_B_USER}@{SERVER_B_IP}", command]
     else:
@@ -433,10 +545,11 @@ def srv_read(path):
 
 def srv_write(path, content):
     if REMOTE_MODE:
+        ensure_ssh_known_hosts()
         cmd = ["ssh", "-i", SSH_KEY,
                "-o", "BatchMode=yes",
-               "-o", "StrictHostKeyChecking=no",
-               "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "StrictHostKeyChecking=accept-new",
+               "-o", "UserKnownHostsFile=/root/.ssh/known_hosts",
                "-p", str(SERVER_B_PORT), f"{SERVER_B_USER}@{SERVER_B_IP}",
                f"cat > {shlex.quote(path)}"]
         try:
@@ -1165,8 +1278,13 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       <div class="form-group" style="margin-bottom: 0.5rem;">
         <input type="password" id="tg-token" placeholder="Токен бота (123456789:ABC-DEF1234...)" autocomplete="off">
       </div>
-      <div class="form-group">
+      <div class="form-group" style="margin-bottom: 0.5rem;">
         <input type="text" id="tg-chat" placeholder="Chat ID (например, 123456789)" autocomplete="off">
+      </div>
+      <div class="form-group" style="margin-bottom: 0.5rem;">
+        <input type="text" id="tg-admin-ids" placeholder="Ваш Telegram user ID (для групп обязательно)" autocomplete="off">
+      </div>
+      <div class="form-group">
         <button class="btn btn-primary" onclick="saveNotify()">Сохранить</button>
         <button class="btn" onclick="testNotify()">Отправить тест</button>
       </div>
@@ -1706,6 +1824,7 @@ async function loadNotify() {
     if (d.configured) {
       el.innerHTML = `<div class="alert ok">✅ Уведомления настроены. Бот: <code>${escapeHtml(d.token_masked)}</code>, chat_id: <code>${escapeHtml(d.chat_id)}</code></div>`;
       document.getElementById('tg-chat').value = d.chat_id || '';
+      document.getElementById('tg-admin-ids').value = d.admin_ids || '';
     } else {
       el.innerHTML = `<div class="alert err">⚠️ Уведомления пока не настроены</div>`;
     }
@@ -1715,12 +1834,13 @@ async function loadNotify() {
 async function saveNotify() {
   const token = document.getElementById('tg-token').value.trim();
   const chat_id = document.getElementById('tg-chat').value.trim();
+  const admin_ids = document.getElementById('tg-admin-ids').value.trim();
   if (!token || !chat_id) { alert('Заполните токен и chat_id'); return; }
   showLoader('Сохранение настроек...');
   try {
     const r = await fetch(BASE_URL + '/api/notify/settings', {
       method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({token, chat_id})
+      body: JSON.stringify({token, chat_id, admin_ids})
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Ошибка сервера');
@@ -2017,12 +2137,13 @@ setInterval(pollPendingUsers, 15000);
 </html>"""
 
 def render_login(error=""):
-    err = f'<div class="error-msg">{error}</div>' if error else ""
-    return LOGIN_TEMPLATE.replace("__ERR__", err).replace("__LABEL__", SERVER_LABEL).replace("__BASE__", BASE_URL)
+    err = f'<div class="error-msg">{html.escape(error)}</div>' if error else ""
+    return LOGIN_TEMPLATE.replace("__ERR__", err).replace("__LABEL__", html.escape(SERVER_LABEL)).replace("__BASE__", BASE_URL)
+
 
 def render_page(clients, message="", error=""):
-    msg = f'<div class="alert ok">✅ {message}</div>' if message else ""
-    err = f'<div class="alert err">❌ {error}</div>' if error else ""
+    msg = f'<div class="alert ok">✅ {html.escape(message)}</div>' if message else ""
+    err = f'<div class="alert err">❌ {html.escape(error)}</div>' if error else ""
     trx, ttx = total_traffic(clients)
     # Управление выходным шлюзом (вкладка «Серверы») есть только в каскаде
     servers_tab = '<button class="tab" onclick="switchTab(\'servers\')">🌐 Серверы</button>' if INSTALL_MODE == "3" else ""
@@ -2035,7 +2156,7 @@ def render_page(clients, message="", error=""):
     return (PAGE_TEMPLATE
             .replace("__MSG__", msg)
             .replace("__ERR__", err)
-            .replace("__LABEL__", f"{SERVER_LABEL} · {MODE_LABEL}")
+            .replace("__LABEL__", html.escape(f"{SERVER_LABEL} · {MODE_LABEL}"))
             .replace("__SERVERS_TAB__", servers_tab)
             .replace("__PROTO_HOST__", proto_host)
             .replace("__AWG_HINT__", awg_hint)
@@ -2046,6 +2167,24 @@ def render_page(clients, message="", error=""):
 
 # ================ Routes ================
 app = FastAPI(docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+    )
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
 
 @app.exception_handler(RedirectToLogin)
 async def _rtl(request: Request, exc: RedirectToLogin):
@@ -2063,7 +2202,7 @@ async def login_page(request: Request, error: str = ""):
 
 @app.post("/login")
 async def login_submit(request: Request, username: str = Form(...), password: str = Form(...)):
-    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+    ip = client_ip(request)
     if _login_blocked(ip):
         return RedirectResponse(
             f"{BASE_URL}/login?error=Слишком+много+попыток.+Подождите+10+минут", status_code=303)
@@ -2072,12 +2211,16 @@ async def login_submit(request: Request, username: str = Form(...), password: st
     except RuntimeError:
         return RedirectResponse(f"{BASE_URL}/login?error=Config+Error", status_code=303)
 
-    if not (hmac.compare_digest(username, u) and verify_password(password, p, ph)):
+    valid = await run_in_threadpool(verify_password, password, p, ph)
+    if not (hmac.compare_digest(username, u) and valid):
         _register_login_fail(ip, username)
         await asyncio.sleep(1)
         return RedirectResponse(f"{BASE_URL}/login?error=Неверный+логин+или+пароль", status_code=303)
 
     _clear_login_fails(ip)
+    if not ph or password_needs_rehash(ph):
+        await run_in_threadpool(upgrade_admin_password, password)
+        ph = load_credentials()[2]
     r = RedirectResponse(f"{BASE_URL}/", status_code=303)
     r.set_cookie(SESSION_COOKIE, make_token(ph or p, int(time.time())), max_age=SESSION_DAYS*86400,
                  httponly=True, secure=True, samesite="lax", path="/")
@@ -2136,7 +2279,8 @@ async def api_notify_status(request: Request):
     token = cfg.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = cfg.get("TELEGRAM_CHAT_ID", "")
     masked = (token[:5] + "…" + token[-4:]) if len(token) > 12 else ("*" * len(token))
-    return {"configured": bool(token and chat_id), "token_masked": masked, "chat_id": chat_id}
+    return {"configured": bool(token and chat_id), "token_masked": masked, "chat_id": chat_id,
+            "admin_ids": cfg.get("TELEGRAM_ADMIN_IDS", "")}
 
 @app.post("/api/notify/settings")
 async def api_notify_save(request: Request):
@@ -2144,20 +2288,26 @@ async def api_notify_save(request: Request):
     body = await request.json()
     token = str(body.get("token", "")).strip()
     chat_id = str(body.get("chat_id", "")).strip()
+    admin_ids_raw = str(body.get("admin_ids", "")).strip()
+    admin_ids = [uid for uid in re.split(r"[,\s]+", admin_ids_raw) if uid]
     if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", token):
         return JSONResponse({"error": "Некорректный формат токена (ожидается 123456:ABC-DEF...)"}, status_code=400)
     if not re.fullmatch(r"-?\d{5,}", chat_id):
         return JSONResponse({"error": "Некорректный chat_id (ожидается число)"}, status_code=400)
+    if any(not re.fullmatch(r"\d+", uid) for uid in admin_ids):
+        return JSONResponse({"error": "TELEGRAM_ADMIN_IDS: только числовые user ID через запятую"}, status_code=400)
+    admin_ids_value = ",".join(dict.fromkeys(admin_ids))
     try:
         # Сохраняем прочие ключи (TELEGRAM_BOT_ALLOWED и т.п.) — не затираем файл целиком
         keep = []
         if os.path.exists(NOTIFY_CONF):
             with open(NOTIFY_CONF, encoding="utf-8") as f:
                 for line in f:
-                    if line.strip() and not line.startswith(("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")):
+                    if line.strip() and not line.startswith(("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ADMIN_IDS")):
                         keep.append(line.rstrip("\n"))
         with open(NOTIFY_CONF, "w", encoding="utf-8") as f:
             f.write(f'TELEGRAM_BOT_TOKEN="{token}"\nTELEGRAM_CHAT_ID="{chat_id}"\n')
+            f.write(f'TELEGRAM_ADMIN_IDS="{admin_ids_value}"\n')
             for line in keep:
                 f.write(line + "\n")
         os.chmod(NOTIFY_CONF, 0o600)
@@ -2586,10 +2736,10 @@ def client_portal_url() -> str:
     return f"https://{host}:8000{PUB_PREFIX}"
 
 def render_user_page(title, body, error="", ok=""):
-    err = f'<div class="error-msg">{error}</div>' if error else ""
-    okh = f'<div class="ok-msg">{ok}</div>' if ok else ""
-    return (USER_AUTH_TEMPLATE.replace("__TITLE__", title).replace("__ERR__", err)
-            .replace("__OK__", okh).replace("__BODY__", body).replace("__LABEL__", SERVER_LABEL)
+    err = f'<div class="error-msg">{html.escape(error)}</div>' if error else ""
+    okh = f'<div class="ok-msg">{html.escape(ok)}</div>' if ok else ""
+    return (USER_AUTH_TEMPLATE.replace("__TITLE__", html.escape(title)).replace("__ERR__", err)
+            .replace("__OK__", okh).replace("__BODY__", body).replace("__LABEL__", html.escape(SERVER_LABEL))
             .replace("__BASE__", BASE_URL))
 
 REGISTER_BODY = """<form method="post" action="__BASE__/register">
@@ -2620,6 +2770,15 @@ async def register_submit(request: Request, username: str = Form(...), email: st
     username = username.strip()
     email = email.strip().lower()
     pfx = req_prefix(request)
+    ip = client_ip(request)
+    _prune_rate_limits()
+    attempts = _registration_attempts.setdefault(ip, [])
+    if len(attempts) >= 5:
+        return RedirectResponse(
+            f"{pfx}/register?error={urllib.parse.quote_plus('Слишком много заявок. Попробуйте через час')}",
+            status_code=303)
+    attempts.append(time.time())
+
     def fail(msg):
         return RedirectResponse(f"{pfx}/register?error={urllib.parse.quote_plus(msg)}", status_code=303)
     if not USERNAME_RE.fullmatch(username):
@@ -2641,8 +2800,9 @@ async def register_submit(request: Request, username: str = Form(...), email: st
     if exists:
         conn.close()
         return fail("Этот логин занят")
+    pass_hash = await run_in_threadpool(hash_password, password)
     conn.execute("INSERT INTO users(username,email,pass_hash,status,created_ts) VALUES(?,?,?,?,?)",
-                 (username, email, hash_password(password), "pending", int(time.time())))
+                 (username, email, pass_hash, "pending", int(time.time())))
     conn.commit()
     conn.close()
     tg_send_buttons(
@@ -2666,22 +2826,23 @@ async def ulogin_page(request: Request, error: str = ""):
 @app.post("/cli/ulogin")
 async def ulogin_submit(request: Request, username: str = Form(...), password: str = Form(...)):
     pfx = req_prefix(request)
-    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+    ip = client_ip(request)
     if _login_blocked(ip):
         return RedirectResponse(
             f"{pfx}/ulogin?error=Слишком+много+попыток.+Подождите+10+минут", status_code=303)
     u = get_user(username.strip())
-    ok = False
-    if u:
-        try:
-            _, salt, hexd = u["pass_hash"].split(":", 2)
-            ok = hmac.compare_digest(hashlib.sha256((salt + password).encode()).hexdigest(), hexd)
-        except ValueError:
-            ok = False
+    stored_hash = u["pass_hash"] if u else DUMMY_PASSWORD_HASH
+    ok = await run_in_threadpool(verify_password_hash, password, stored_hash)
     if not ok:
         _register_login_fail(ip, username)
         await asyncio.sleep(1)
         return RedirectResponse(f"{pfx}/ulogin?error=Неверный+логин+или+пароль", status_code=303)
+    if password_needs_rehash(stored_hash):
+        new_hash = await run_in_threadpool(hash_password, password)
+        conn = users_db()
+        conn.execute("UPDATE users SET pass_hash=? WHERE username=?", (new_hash, u["username"]))
+        conn.commit()
+        conn.close()
     if u["status"] == "pending":
         return RedirectResponse(
             f"{pfx}/ulogin?error={urllib.parse.quote_plus('Заявка ещё на рассмотрении у администратора')}",
@@ -2692,7 +2853,7 @@ async def ulogin_submit(request: Request, username: str = Form(...), password: s
             status_code=303)
     _clear_login_fails(ip)
     r = RedirectResponse(f"{pfx}/cabinet", status_code=303)
-    r.set_cookie(USER_COOKIE, make_user_token(u["username"], int(time.time())), max_age=SESSION_DAYS*86400,
+    r.set_cookie(USER_COOKIE, make_user_token(u["username"], int(time.time()), u["session_version"]), max_age=SESSION_DAYS*86400,
                  httponly=True, secure=True, samesite="lax", path="/")
     return r
 
@@ -2711,8 +2872,8 @@ async def _rtul(request: Request, exc: RedirectToUserLogin):
 @app.get("/cli/cabinet", response_class=HTMLResponse)
 async def cabinet_page(request: Request):
     username = current_client(request)
-    return (CABINET_TEMPLATE.replace("__USERNAME__", username)
-            .replace("__LABEL__", SERVER_LABEL).replace("__BASE__", req_prefix(request)))
+    return (CABINET_TEMPLATE.replace("__USERNAME__", html.escape(username))
+            .replace("__LABEL__", html.escape(SERVER_LABEL)).replace("__BASE__", req_prefix(request)))
 
 # --- общий хелпер создания/удаления конфига-устройства ---
 TRANSLIT = {"а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"e","ж":"zh","з":"z",
@@ -2769,20 +2930,21 @@ def delete_device(client_name: str, owner: str = "") -> tuple:
     """(ok, error). owner задан — проверяем владельца (кабинет)."""
     conn = users_db()
     row = conn.execute("SELECT owner FROM devices WHERE client_name=?", (client_name,)).fetchone()
+    conn.close()
     if not row:
-        conn.close()
         return False, "Конфиг не найден"
     if owner and row[0] != owner:
-        conn.close()
         return False, "Это не ваш конфиг"
-    conn.execute("DELETE FROM devices WHERE client_name=?", (client_name,))
-    conn.commit()
-    conn.close()
     ok, out, err = srv_exec(f"printf 'y\\n' | {REMOVE_SCRIPT} {shlex.quote(client_name)}", 90)
     _clients_cache["ts"] = 0.0
-    _backup_async()
     if not ok:
         return False, ((err or "") + (out or "")).strip()[-200:] or "Ошибка удаления"
+    conn = users_db()
+    conn.execute("DELETE FROM devices WHERE client_name=?", (client_name,))
+    conn.execute("DELETE FROM limits WHERE scope='device' AND target=?", (client_name,))
+    conn.commit()
+    conn.close()
+    _backup_async()
     return True, ""
 
 def _devices_status_map():
@@ -2962,9 +3124,14 @@ async def api_user_delete(request: Request, username: str):
     devs = [r[0] for r in conn.execute("SELECT client_name FROM devices WHERE owner=?", (n,)).fetchall()]
     conn.close()
     for d in devs:
-        await run_in_threadpool(delete_device, d)
+        ok, err = await run_in_threadpool(delete_device, d)
+        if not ok:
+            return JSONResponse(
+                {"error": f"Не удалось удалить конфиг {d}: {err}. Пользователь и оставшиеся конфиги сохранены."},
+                status_code=500)
     conn = users_db()
     conn.execute("DELETE FROM users WHERE username=?", (n,))
+    conn.execute("DELETE FROM limits WHERE scope='user' AND target=?", (n,))
     conn.commit()
     conn.close()
     _notify(f"🗑 <b>Пользователь удалён</b>\nЛогин: <code>{n}</code>, конфигов удалено: {len(devs)}")
@@ -3044,8 +3211,11 @@ async def api_user_reset_pass(request: Request, username: str):
     new_pass = str(body.get("password", ""))
     if len(new_pass) < 8:
         return JSONResponse({"error": "Пароль должен быть не короче 8 символов"}, status_code=400)
+    new_hash = await run_in_threadpool(hash_password, new_pass)
     conn = users_db()
-    cur = conn.execute("UPDATE users SET pass_hash=? WHERE username=?", (hash_password(new_pass), n))
+    cur = conn.execute(
+        "UPDATE users SET pass_hash=?, session_version=session_version+1 WHERE username=?",
+        (new_hash, n))
     conn.commit()
     found = cur.rowcount > 0
     conn.close()

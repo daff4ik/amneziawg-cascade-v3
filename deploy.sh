@@ -10,6 +10,10 @@
 # =====================================================================
 set -euo pipefail
 
+[[ $EUID -ne 0 ]] && { echo "Ошибка: запускать от root"; exit 1; }
+mkdir -p /root/.ssh && chmod 700 /root/.ssh
+touch /root/.ssh/known_hosts && chmod 600 /root/.ssh/known_hosts
+
 # ==================== Парсинг аргументов ====================
 UPDATE_MODE=0
 RESTORE_MODE=0
@@ -168,11 +172,11 @@ else
         export SSHPASS="$DE_PASS"
 
         say "Скачивание последнего бэкапа с SERVER-B"
-        BK_FILE=$(sshpass -e ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        BK_FILE=$(sshpass -e ssh -n -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
             -o ConnectTimeout=15 -p "$DE_SSH_PORT" "$DE_SSH_USER@$DE_IP" \
             "ls -1t /root/amnezia-backups/amnezia-backup-*.tar.gz 2>/dev/null | head -1" | tr -d '\r')
         [[ -z "$BK_FILE" ]] && { err "На SERVER-B нет бэкапов (/root/amnezia-backups/)"; exit 1; }
-        sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        sshpass -e scp -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
             -P "$DE_SSH_PORT" "$DE_SSH_USER@$DE_IP:$BK_FILE" /tmp/amnezia-restore.tar.gz
         tar -xzf /tmp/amnezia-restore.tar.gz -C /
         rm -f /tmp/amnezia-restore.tar.gz
@@ -249,7 +253,6 @@ fi
 #  Проверки окружения
 # =====================================================================
 say "Проверка окружения"
-[[ $EUID -ne 0 ]] && { err "Запускать от root"; exit 1; }
 command -v apt >/dev/null || { err "Нужен Ubuntu/Debian"; exit 1; }
 command -v curl >/dev/null || { apt update -qq < /dev/null && apt install -y -qq curl < /dev/null; }
 command -v python3 >/dev/null || { err "Нужен python3"; exit 1; }
@@ -344,12 +347,12 @@ if [[ $UPDATE_MODE -eq 0 ]]; then
 
     run_de() {
         # -n: stdin ssh отключён, чтобы не «съедать» ответы при запуске через pipe
-        sshpass -e ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        sshpass -e ssh -n -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
             -o ConnectTimeout=15 \
             -p "$DE_SSH_PORT" "$DE_SSH_USER@$DE_IP" "$@"
     }
     scp_de() {
-        sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        sshpass -e scp -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
             -P "$DE_SSH_PORT" "$1" "$DE_SSH_USER@$DE_IP:$2"
     }
 
@@ -918,12 +921,20 @@ if [[ "$INSTALL_PANEL" =~ ^[yYдД] ]]; then
     chmod 700 /opt/amnezia-panel.py
 
     if [[ "$AUTH_CHOICE" != "keep" ]]; then
-        # Пароль хранится только в виде хэша с солью
-        PANEL_SALT=$(openssl rand -hex 16)
-        PANEL_HASH=$(printf '%s' "${PANEL_SALT}${PANEL_PASS}" | sha256sum | awk '{print $1}')
+        # PBKDF2-HMAC-SHA256 с солью; старые SHA-256-хэши панель обновит при входе
+        PANEL_HASH=$(PANEL_PASS="$PANEL_PASS" python3 - <<'PY'
+import hashlib
+import os
+import secrets
+password = os.environ["PANEL_PASS"].encode()
+salt = secrets.token_hex(16)
+digest = hashlib.pbkdf2_hmac("sha256", password, salt.encode(), 600_000).hex()
+print(f"pbkdf2_sha256$600000${salt}${digest}")
+PY
+)
         cat > /etc/amnezia-panel.conf <<EOF
 username=$PANEL_USER
-password_hash=sha256:$PANEL_SALT:$PANEL_HASH
+password_hash=$PANEL_HASH
 EOF
         chmod 600 /etc/amnezia-panel.conf
     fi

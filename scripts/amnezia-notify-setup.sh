@@ -24,9 +24,16 @@ read -p "Введите TELEGRAM_BOT_TOKEN: " TOKEN
 read -p "Введите TELEGRAM_CHAT_ID: " CHAT_ID
 [[ -z "$CHAT_ID" ]] && { echo "Ошибка: chat_id пуст"; exit 1; }
 
+read -p "Telegram user ID администраторов через запятую (обязательно для групп): " ADMIN_IDS
+if [[ -n "$ADMIN_IDS" && ! "$ADMIN_IDS" =~ ^[0-9]+([,[:space:]]+[0-9]+)*$ ]]; then
+    echo "Ошибка: TELEGRAM_ADMIN_IDS должен содержать только числовые user ID через запятую"
+    exit 1
+fi
+
 cat > "$CONFIG" <<EOF
 TELEGRAM_BOT_TOKEN="$TOKEN"
 TELEGRAM_CHAT_ID="$CHAT_ID"
+TELEGRAM_ADMIN_IDS="$ADMIN_IDS"
 EOF
 chmod 600 "$CONFIG"
 

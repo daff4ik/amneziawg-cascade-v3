@@ -32,7 +32,7 @@ fi
 
 if [[ -n "${SERVER_B_IP:-}" && -f /root/.ssh/id_ed25519 ]]; then
     echo "=== SERVER-B ($SERVER_B_IP) ==="
-    ssh -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no \
+    ssh -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
         -o ConnectTimeout=15 -p "${SERVER_B_PORT:-22}" "${SERVER_B_USER:-root}@$SERVER_B_IP" \
         "apt update -qq < /dev/null \
          && apt install -y --only-upgrade \$(dpkg-query -W -f='\${Package}\n' | grep '^amneziawg') < /dev/null \

@@ -6,6 +6,7 @@
 #  Настройки — /etc/amnezia-notify.conf:
 #    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 #    TELEGRAM_BOT_ALLOWED — доп. chat_id через запятую (опционально)
+#    TELEGRAM_ADMIN_IDS — user ID администраторов; обязательно для групп
 # =====================================================================
 import json
 import os
@@ -44,6 +45,16 @@ for cid in re.split(r"[,\s]+", CFG.get("TELEGRAM_CHAT_ID", "") + " " + CFG.get("
     cid = cid.strip().strip("\\").strip('"').strip("'").strip()
     if cid:
         ALLOWED.add(cid)
+ADMIN_IDS = {
+    uid for uid in re.split(r"[,\s]+", CFG.get("TELEGRAM_ADMIN_IDS", ""))
+    if re.fullmatch(r"\d+", uid)
+}
+
+
+def actor_allowed(chat_type, user_id):
+    if chat_type not in ("group", "supergroup", "channel"):
+        return True
+    return bool(ADMIN_IDS) and str(user_id) in ADMIN_IDS
 
 # URL панели для Mini App (если настроен stealth на домене)
 _stealth = load_conf(STEALTH_CONF)
@@ -426,6 +437,12 @@ def main():
                 if chat_id not in ALLOWED:
                     log(f"IGNORED callback chat={chat_id} (добавьте в TELEGRAM_BOT_ALLOWED)")
                     continue
+                actor_id = cb.get("from", {}).get("id", "")
+                if not actor_allowed(chat.get("type"), actor_id):
+                    log(f"DENIED callback chat={chat_id} user={actor_id}")
+                    api("answerCallbackQuery", callback_query_id=cb["id"],
+                        text="Управление разрешено только администраторам")
+                    continue
                 try:
                     api("answerCallbackQuery", callback_query_id=cb["id"])
                     handle_callback(chat_id, cb["id"], cb.get("data", ""),
@@ -450,6 +467,11 @@ def main():
                          f"🔒 Это приватный бот управления VPN.\n"
                          f"Ваш chat_id: <code>{esc(chat_id)}</code>\n"
                          f"Передайте его администратору — он добавит вас в список доступа.")
+                continue
+            actor_id = msg.get("from", {}).get("id", "")
+            if not actor_allowed(chat.get("type"), actor_id):
+                log(f"DENIED chat={chat_id} user={actor_id}")
+                send(chat_id, "⛔ Ваш Telegram user ID не входит в TELEGRAM_ADMIN_IDS.")
                 continue
             if time.time() - msg.get("date", 0) > MAX_MSG_AGE:
                 continue

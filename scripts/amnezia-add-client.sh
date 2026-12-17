@@ -26,6 +26,9 @@ DNS6="${CLIENT_DNS6:-2606:4700:4700::1111, 2606:4700:4700::1001}"
 
 # === Проверка прав ===
 [[ $EUID -ne 0 ]] && { echo "Ошибка: запускать от root (sudo $0)"; exit 1; }
+command -v flock >/dev/null || { echo "Ошибка: не найден flock (util-linux)"; exit 1; }
+exec 9>/run/amnezia-client.lock
+flock -w 120 9 || { echo "Ошибка: другая операция с клиентами не завершилась за 120 секунд"; exit 1; }
 [[ ! -f "$SERVER_PUBKEY_FILE" ]] && { echo "Ошибка: нет файла $SERVER_PUBKEY_FILE"; exit 1; }
 
 # === Имя клиента ===
@@ -118,6 +121,8 @@ EOF
 chmod 600 "$CONF"
 
 # === Добавление peer на сервере ===
+SERVER_BACKUP=$(mktemp "$AWG_DIR/.awg1.conf.XXXXXX")
+cp "$AWG_DIR/$AWG_IFACE.conf" "$SERVER_BACKUP"
 cat >> "$AWG_DIR/$AWG_IFACE.conf" <<EOF
 
 [Peer]
@@ -127,7 +132,14 @@ AllowedIPs = $SERVER_ALLOWED_IPS
 EOF
 
 # === Перезапуск ===
-systemctl restart "awg-quick@$AWG_IFACE"
+if ! systemctl restart "awg-quick@$AWG_IFACE"; then
+    cp "$SERVER_BACKUP" "$AWG_DIR/$AWG_IFACE.conf"
+    rm -f "$SERVER_BACKUP" "$CONF"
+    systemctl restart "awg-quick@$AWG_IFACE" || true
+    echo "Ошибка: не удалось перезапустить $AWG_IFACE; новый клиент откачен" >&2
+    exit 1
+fi
+rm -f "$SERVER_BACKUP"
 
 echo ""
 echo "=============================================="

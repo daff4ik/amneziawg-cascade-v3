@@ -25,6 +25,8 @@ warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
 
 [[ $EUID -ne 0 ]] && { err "Запускать от root (sudo $0)"; exit 1; }
+mkdir -p /root/.ssh && chmod 700 /root/.ssh
+touch /root/.ssh/known_hosts && chmod 600 /root/.ssh/known_hosts
 [[ -f "$CASCADE_ENV" ]] || { err "Нет $CASCADE_ENV — система не развёрнута"; exit 1; }
 source "$CASCADE_ENV"
 [[ "${INSTALL_MODE:-3}" == "3" ]] || { err "Переключение SERVER-B поддерживается только в каскадном режиме (INSTALL_MODE=3)"; exit 1; }
@@ -52,11 +54,11 @@ command -v sshpass >/dev/null || { apt update -qq < /dev/null && apt install -y 
 export SSHPASS="$NB_PASS"
 
 run_nb() {
-    sshpass -e ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    sshpass -e ssh -n -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
         -o ConnectTimeout=15 -p "$NB_PORT" "$NB_USER@$NB_IP" "$@"
 }
 scp_nb() {
-    sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    sshpass -e scp -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
         -P "$NB_PORT" "$1" "$NB_USER@$NB_IP:$2"
 }
 
