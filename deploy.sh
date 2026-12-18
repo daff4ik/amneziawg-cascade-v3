@@ -198,6 +198,14 @@ else
         INSTALL_PANEL=n
         [[ -f /etc/amnezia-panel.conf ]] && INSTALL_PANEL=y
         INSTALL_F2B=y
+        SETUP_STEALTH=n
+        STEALTH_SECRET=""
+        if [[ "$INSTALL_PANEL" =~ ^[yYдД] && -f /etc/amnezia-stealth.conf ]]; then
+            STEALTH_SECRET=$(awk -F'=' '/^secret_path=/ {print $2}' /etc/amnezia-stealth.conf | tr -d ' \r\n')
+            if [[ ! "$ENDPOINT_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && -n "$STEALTH_SECRET" ]]; then
+                SETUP_STEALTH=y
+            fi
+        fi
         ok "Параметры из бэкапа: сервер '$SERVER_NAME', endpoint $ENDPOINT_HOST, IPv6 $([[ "$IPV6_ENABLED" == "1" ]] && echo вкл || echo выкл)"
     else
     read -p "IP-адрес этого сервера (SERVER-A): " RU_IP
@@ -229,21 +237,19 @@ else
     read -p "Установить Fail2Ban на оба сервера (защита от брутфорса)? (y/n) [y]: " INSTALL_F2B
     INSTALL_F2B="${INSTALL_F2B:-y}"
 
-    # Stealth сразу при установке: если Endpoint — домен, прячем панель за него
+    # При доменном Endpoint Stealth и доменный HTTPS настраиваются автоматически.
     SETUP_STEALTH=n
     STEALTH_SECRET=""
     if [[ ! "$ENDPOINT_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$INSTALL_PANEL" =~ ^[yYдД] ]]; then
+        SETUP_STEALTH=y
         echo ""
-        echo "Убедитесь, что A-запись домена $ENDPOINT_HOST уже указывает на $RU_IP — иначе SSL не выпустится."
-        read -p "Спрятать веб-панель за доменом $ENDPOINT_HOST сразу (stealth-режим)? (y/n) [y]: " SETUP_STEALTH
-        SETUP_STEALTH="${SETUP_STEALTH:-y}"
-        if [[ "$SETUP_STEALTH" =~ ^[yYдД] ]]; then
-            read -p "Кодовое слово для скрытого пути панели (латиница/цифры, без слэшей): " STEALTH_SECRET
-            STEALTH_SECRET=$(echo "$STEALTH_SECRET" | tr -d '/' | sed 's/[^a-zA-Z0-9_-]//g')
-            if [[ -z "$STEALTH_SECRET" ]]; then
-                warn "Кодовое слово пустое — stealth пропускаю (можно настроить позже через --update)"
-                SETUP_STEALTH=n
-            fi
+        echo "Для домена $ENDPOINT_HOST автоматически будут настроены HTTPS и Stealth."
+        echo "A-запись домена должна указывать на $RU_IP — иначе останется аварийный HTTPS по IP."
+        read -p "Кодовое слово для скрытого пути панели (Enter = сгенерировать): " STEALTH_SECRET
+        STEALTH_SECRET=$(echo "$STEALTH_SECRET" | tr -d '/' | sed 's/[^a-zA-Z0-9_-]//g')
+        if [[ -z "$STEALTH_SECRET" ]]; then
+            STEALTH_SECRET=$(openssl rand -hex 12)
+            echo "Сгенерирован секретный путь: $STEALTH_SECRET"
         fi
     fi
     fi
@@ -936,7 +942,18 @@ PY
         cat > /etc/amnezia-panel.conf <<EOF
 username=$PANEL_USER
 password_hash=$PANEL_HASH
+host=0.0.0.0
+ssl=true
+base_url=
 EOF
+        chmod 600 /etc/amnezia-panel.conf
+    fi
+
+    # Без активного Stealth панель сразу доступна по HTTPS по IP.
+    # В restore без сохранённых параметров Stealth это также восстанавливает аварийный доступ.
+    if [[ $UPDATE_MODE -eq 0 && "${SETUP_STEALTH:-n}" != "y" ]]; then
+        sed -i '/^host=/d; /^ssl=/d; /^base_url=/d' /etc/amnezia-panel.conf
+        printf 'host=0.0.0.0\nssl=true\nbase_url=\n' >> /etc/amnezia-panel.conf
         chmod 600 /etc/amnezia-panel.conf
     fi
 
@@ -1001,7 +1018,7 @@ if [[ $UPDATE_MODE -eq 0 && "${SETUP_STEALTH:-n}" =~ ^[yYдД] && "$INSTALL_PANE
     download_url "stealth-setup.sh" /tmp/stealth-setup.sh
     if [[ -f /tmp/stealth-setup.sh ]]; then
         STEALTH_DOMAIN="$ENDPOINT_HOST" STEALTH_SECRET_PATH="$STEALTH_SECRET" bash /tmp/stealth-setup.sh \
-            || warn "Stealth не настроился — повторите позже: deploy.sh --update"
+            || warn "Доменный HTTPS/Stealth не настроился — сохранён аварийный доступ https://$RU_IP:8000"
         rm -f /tmp/stealth-setup.sh
     else
         warn "Не удалось скачать stealth-setup.sh — настройте позже: deploy.sh --update"

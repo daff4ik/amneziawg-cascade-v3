@@ -250,6 +250,8 @@ else
     echo "     --fullchain-file /etc/amnezia-panel-ssl/fullchain.pem \\"
     echo "     --reloadcmd 'systemctl reload nginx'"
     echo "   и запустите этот скрипт ещё раз."
+    echo "Панель НЕ переведена в Stealth: аварийный HTTPS по IP сохранён."
+    exit 1
 fi
 fi
 
