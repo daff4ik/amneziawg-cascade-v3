@@ -284,6 +284,7 @@ SCRIPTS_TO_DOWNLOAD=(
     amnezia-server-install.sh
     amnezia-backup.sh
     amnezia-backup-cloud.sh
+    amnezia-uninstall.sh
     amnezia-update-awg.sh
     amnezia-restore-b.sh
 )

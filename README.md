@@ -191,9 +191,38 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-c
 * **Основной протокол:** `sudo amnezia-proto-amneziawg.sh status|update`
 * **Конвертер конфига в vpn:// ссылку:** `sudo amnezia-vpn-link.py /root/clients/<имя>.conf "<имя сервера>"`
 * **Временный доступ к панели по IP:8000 (при включённом Stealth):** `sudo amnezia-panel-access.sh on|off`
+* **Полное удаление проекта:** `sudo amnezia-uninstall.sh --dry-run`
 * **Отправить тестовое уведомление в Telegram:** `sudo amnezia-notify.sh "текст"`
 
 Внутренние скрипты (вызываются системой, вручную обычно не нужны): `amnezia-server-install.sh` (ставит пакеты AmneziaWG, вызывается deploy.sh), `amnezia-traffic-collector.py` (сбор статистики трафика по cron), `amnezia-notify.sh` (отправка уведомлений из других скриптов).
+
+## 🧹 Полное удаление с SERVER-A и SERVER-B
+
+Сначала скачайте нужные резервные копии: удаление необратимо, включая клиентов, пользователей, ключи, настройки, `/var/www/stealth` и локальные архивы. Если команда ещё не установлена, выполните `deploy.sh --update`.
+
+Посмотреть план без изменений:
+
+```bash
+sudo amnezia-uninstall.sh --dry-run
+```
+
+Очистить только текущий сервер (с интерактивным подтверждением `УДАЛИТЬ`):
+
+```bash
+sudo amnezia-uninstall.sh
+```
+
+Очистить оба сервера одной командой с SERVER-A:
+
+```bash
+sudo amnezia-uninstall.sh --all
+```
+
+Для неинтерактивного запуска добавьте `--yes`. Режим `--all` использует сохранённые `SERVER_B_*` и SSH-ключ, сначала очищает SERVER-B, затем удаляет из его `authorized_keys` **только ключ SERVER-A** и очищает SERVER-A. Если удалённая очистка не удалась, локальная продолжается, а команда завершается с кодом ошибки и предупреждением для ручного повторения.
+
+Удаляются только специфичные для проекта службы, конфиги, данные, cron-задачи, команды и пакеты `amneziawg*`. Python, Nginx, Certbot/acme.sh, Fail2Ban, Unbound, rclone, sshpass и остальные общие приложения остаются; массовый `apt autoremove` не выполняется. Чужие сайты, сертификаты Let's Encrypt, `/root/.ssh/known_hosts` и другие SSH-ключи не изменяются. Локальный `id_ed25519*` сохраняется по умолчанию, его можно удалить явным `--remove-ssh-key`. Пакеты AmneziaWG можно оставить через `--keep-packages`.
+
+Облачные архивы, DNS-записи и настройки Telegram не удаляются. `--dry-run --all` показывает удалённое действие, но не подключается к SERVER-B.
 
 ## 📱 Клиентские приложения
 
