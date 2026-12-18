@@ -32,7 +32,7 @@ for arg in "$@"; do
 done
 
 # ==================== Константы ====================
-REPO_URL="https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main"
+REPO_URL="https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental"
 
 AWG_DIR="/etc/amnezia/amneziawg"
 AWG_TUNNEL_PORT="8443"
@@ -293,9 +293,9 @@ SCRIPTS_TO_DOWNLOAD=(
 PROTOCOLS=(amneziawg amnezia-dns mtproxy telemt)
 
 MIRRORS=(
-    "https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main"
-    "https://ghproxy.net/https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main"
-    "https://mirror.ghproxy.com/https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main"
+    "https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental"
+    "https://ghproxy.net/https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental"
+    "https://mirror.ghproxy.com/https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental"
 )
 
 # Запоминаем первое рабочее зеркало, чтобы не перебирать все для каждого файла
@@ -988,7 +988,7 @@ EOF
     rm -f /tmp/amnezia-panel.py /tmp/amnezia-panel.service
 
     echo "  ↓ Сохранение текущей версии репозитория"
-    LATEST_SHA=$(curl -s "https://api.github.com/repos/daff4ik/amneziawg-cascade-v3/commits/main" \
+    LATEST_SHA=$(curl -s "https://api.github.com/repos/daff4ik/amneziawg-cascade-v3/commits/experimental" \
         | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" 2>/dev/null || true)
     [[ -n "$LATEST_SHA" ]] && echo "$LATEST_SHA" > /var/lib/amnezia-panel/installed_commit
 fi

@@ -1,6 +1,8 @@
 # 🚀 AmneziaWG Cascade v3 — каскадный VPN + веб-панель с сервисами
 
 > **v3 — отдельная ветка развития проекта.** Стабильная версия v2 остаётся в репозитории [amneziawg-cascade-v2](https://github.com/daff4ik/amneziawg-cascade-v2) без изменений.
+>
+> **Эта версия README предназначена для тестовой ветки `experimental`.** Все команды установки и обновления ниже используют `experimental`. Перед слиянием в `main` ссылки на ветку в README и вспомогательных скриптах необходимо вернуть на `main`.
 
 Каскадный VPN на AmneziaWG 3.1 с обфускацией: клиенты → SERVER-A (РФ) → туннель → SERVER-B (за рубежом) → интернет. `deploy.sh` сразу разворачивает весь каскад, а веб-панель на SERVER-A добавляет сервисы в один клик: собственный DNS с блокировкой рекламы и прокси для Telegram.
 
@@ -32,7 +34,7 @@
 На чистом **SERVER-A** (от `root`, Ubuntu 22.04 / 24.04 / Debian 12):
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main/deploy.sh -o /tmp/deploy.sh >/dev/null; cat /tmp/deploy.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental/deploy.sh -o /tmp/deploy.sh >/dev/null; cat /tmp/deploy.sh)"
 ```
 
 Скрипт интерактивно запросит:
@@ -99,7 +101,7 @@ sudo amnezia-proto-telemt.sh install        # install | remove | restart | statu
 
 **Восстановление на новом сервере A:**
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main/deploy.sh)" -- --restore
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental/deploy.sh)" -- --restore
 ```
 Скрипт заберёт последний бэкап с живого SERVER-B и поднимет базовый каскад. **Если Endpoint — домен, конфиги клиентов менять не нужно:** обновите его A-запись на новый SERVER-A. Если Endpoint — IP старого сервера, клиентские конфиги потребуется перевыпустить или отредактировать и импортировать заново. Если SERVER-B тоже потерян, но у вас есть скачанный архив — разверните его содержимое в корень нового сервера (`tar -xzf amnezia-backup-*.tar.gz -C /`) и выполните `deploy.sh --update`.
 
@@ -108,7 +110,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-c
 Панель прячется за сайтом-заглушкой (Nginx) на вашем домене: по IP и по корню домена открывается нейтральная страница, панель — только по секретному пути `https://домен/кодовое_слово/`. SSL выпускается через Let's Encrypt автоматически.
 
 * **При установке:** если Endpoint — домен, установщик предложит включить Stealth сразу и спросит кодовое слово.
-* **Позже:** `sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main/stealth-setup.sh)"` или `deploy.sh --update`.
+* **Позже:** `sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental/stealth-setup.sh)"` или `deploy.sh --update`.
 * **Свой сайт:** залейте свой `index.html` в `/var/www/stealth` — перенастройка не потребуется.
 * **Аварийный доступ:** `sudo amnezia-panel-access.sh on|off` — временно открыть/закрыть панель по IP:8000.
 
@@ -163,7 +165,7 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-c
 Обновляет скрипты и панель, не трогая конфиги, клиентов и SERVER-B:
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/main/deploy.sh)" -- --update
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/daff4ik/amneziawg-cascade-v3/experimental/deploy.sh)" -- --update
 ```
 
 Панель сама проверяет наличие новых коммитов в этом репозитории (кнопка «🔄 Обновления»).
